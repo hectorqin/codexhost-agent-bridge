@@ -84,15 +84,16 @@ export async function mount(root, api) {
     view = key
     run(null, key === 'network', true)
   }
-  function statusTitle() {
-    const labels = {
+  const stateLabels = () => ({
       running: tr('托管中','Managed'), external: tr('独立运行','External'), stopped: tr('已停止','Stopped'),
       oauth: 'OAuth', bearer: 'Bearer', offline: tr('未连接','Offline'), metadata: tr('检查 OAuth','Check OAuth'),
       unprotected: tr('鉴权异常','Check authentication'), online: tr('已配置','Configured'),
       conflict: tr('443 路由冲突','Port 443 conflict'), incomplete: tr('待配置','Setup needed'),
       missing: tr('未安装','Missing'), login: tr('请登录','Sign in'), unknown: tr('检查失败','Check failed'),
       checking: tr('检测中…','Checking…'), pending: tr('待就绪','Pending'), unreachable: tr('不通','Unreachable'), mismatch: tr('地址不匹配','Mismatch')
-    }
+    })
+  function statusTitle() {
+    const labels = stateLabels()
     const card = (title, state, detail, ok) => el('div','ab-card',label(title),
       el('strong',ok ? 'ab-good' : '',labels[state] ?? '…'),el('small','',detail))
     return el('div','ab-grid',
@@ -120,7 +121,7 @@ export async function mount(root, api) {
     const panel = el('section','ab-panel',controls,...rows,
       row(label(snapshot.pending + tr(' 个回合等待回复',' turns pending')),
         button(tr('同步到 Agent 列表','Sync agents'), () => sync(snapshot.bots),'primary')))
-    const url = publicOk ? publicDetailUrl + '/mcp' : ''
+    const url = publicOk && currentOrigin() ? currentOrigin() + '/mcp' : ''
     return el('div','ab-stack',statusTitle(),panel,
       row(label(tr('连接器地址','Connector URL')),url ? el('code','ab-url',url) : null,
         url ? button(tr('复制地址','Copy URL'),copy(url)) : button(tr('设置连接','Set up'),()=>changeView('network'))))
@@ -204,6 +205,14 @@ export async function mount(root, api) {
     return group(bot.name, row(button(tr('返回','Back'), () => { editing = false; notice = ''; render() }),
       button(tr('复制指令','Copy instructions'), copy(message), 'primary')), label(hint), el('pre','',message))
   }
+  // The self-check origin arrives asynchronously; fall back to the origin already
+  // known for the selected channel so the page never mixes origins across channels.
+  function currentOrigin() {
+    if (publicDetailUrl) return publicDetailUrl
+    if (snapshot.channel === 'cf-quick') return snapshot.tunnel.origin ?? ''
+    if (snapshot.channel === 'cf-named') return snapshot.namedOrigin
+    return net?.origin ?? ''
+  }
   function connections() {
     const service = (action,title) => button(title,()=>run(()=>invoke('service',{action})))
     const bridge = group(tr('消息桥接','MCP bridge'),row(label('MCP · ' + snapshot.mcpPort + '   /   CH · ' + snapshot.localPort),
@@ -236,7 +245,7 @@ export async function mount(root, api) {
       button((snapshot.channel === key ? '● ' : '○ ') + title, () => {
         if (key === snapshot.channel) return
         if (key === 'cf-named') { namedDraft = snapshot.namedOrigin; choosingNamed = true; render(); return }
-        run(async () => { await invoke('channel',{channel:key}); await refreshPublic(); notice = tr('已切换通道。请到云端 Bot 更新连接器地址。','Channel switched. Update the connector URL in your cloud bots.') },true)
+        run(async () => { await invoke('channel',{channel:key}); publicDetailUrl = ''; publicState = 'checking'; await refreshPublic(); notice = tr('已切换通道。请到云端 Bot 更新连接器地址。','Channel switched. Update the connector URL in your cloud bots.') },true)
       }, snapshot.channel === key ? 'selected' : ''))))
     if (choosingNamed) {
       const input = el('input')
@@ -247,7 +256,7 @@ export async function mount(root, api) {
       input.setAttribute('aria-label','Named tunnel origin')
       input.oninput = () => { namedDraft = input.value }
       https.append(label(tr('在 Cloudflare Zero Trust 的隧道 Public Hostname 中，将该域名指向 http://127.0.0.1:' + snapshot.mcpPort + '。桥接会同时转发 MCP 和 OAuth 路径。','Point this hostname to http://127.0.0.1:' + snapshot.mcpPort + ' in your tunnel’s Public Hostname settings. The bridge forwards both MCP and OAuth paths.')),
-        row(input, button(tr('保存并切换','Save and switch'),()=>run(async()=>{ await invoke('channel',{channel:'cf-named',origin:namedDraft}); choosingNamed=false; await refreshPublic(); notice=tr('已切换。请到云端 Bot 更新连接器地址。','Switched. Update the connector URL in your cloud bots.') },true),'primary'),
+        row(input, button(tr('保存并切换','Save and switch'),()=>run(async()=>{ await invoke('channel',{channel:'cf-named',origin:namedDraft}); choosingNamed=false; publicDetailUrl = ''; publicState = 'checking'; await refreshPublic(); notice=tr('已切换。请到云端 Bot 更新连接器地址。','Switched. Update the connector URL in your cloud bots.') },true),'primary'),
           button(tr('取消','Cancel'),()=>{ choosingNamed=false; render() })))
     }
     if (snapshot.channel === 'funnel') {
@@ -266,13 +275,23 @@ export async function mount(root, api) {
       if (snapshot.tunnel.error) https.append(el('div','ab-warning',snapshot.tunnel.error))
       if (!snapshot.tunnel.origin && !snapshot.tunnel.error) https.append(label(tr('正在建立临时隧道…','Starting quick tunnel…')))
     }
-    if (snapshot.channel === 'cf-named' && snapshot.namedOrigin) https.append(el('code','ab-url',snapshot.namedOrigin))
-    if (publicState !== 'unknown') https.append(label((publicOk ? '✓ ' : '⚠ ') + tr('公网自检','Public check') + ' · ' + publicState + (publicDetailUrl ? ' · ' + publicDetailUrl : '')))
+    if (snapshot.channel === 'cf-named') {
+      if (snapshot.namedOrigin) https.append(el('code','ab-url',snapshot.namedOrigin))
+      else if (!choosingNamed) {
+        https.append(label(tr('尚未配置固定域名。','No named origin configured yet.')),
+          button(tr('配置固定域名','Set up named origin'),()=>{ namedDraft=''; choosingNamed=true; render() }))
+      }
+    }
+    if (publicState !== 'unknown') {
+      const origin = currentOrigin()
+      https.append(label((publicOk ? '✓ ' : publicState === 'checking' ? '… ' : '⚠ ') + tr('公网自检','Public check') + ' · ' + ((stateLabels()[publicState] ?? publicState)) + (origin ? ' · ' + origin : '')))
+    }
     https.append(button(tr('公网自检','Check public access'),()=>run(refreshPublic,true)))
     return el('div','ab-stack',statusTitle(),bridge,dock,https)
   }
   let namedDraft = '', choosingNamed = false, publicDetailUrl = ''
   async function refreshPublic(seq) {
+    publicDetailUrl = ''
     // A standalone check gets its own token so an in-flight refresh cannot overwrite it.
     if (seq === undefined) seq = ++refreshSeq
     publicState = 'checking'

@@ -295,7 +295,7 @@ export async function activate(ctx) {
     return true
   })
   ctx.handle('public', async () => {
-    const origin = channel === 'funnel' ? (await network(config)).origin : await publicOrigin()
+    const origin = await publicOrigin()
     if (!origin) return { state: 'pending' }
     try {
       const response = await fetch(origin + '/.well-known/oauth-protected-resource/mcp', { redirect: 'error', signal: AbortSignal.timeout(8000) })
