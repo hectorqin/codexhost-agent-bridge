@@ -1,0 +1,9 @@
+{
+  "manifestVersion": 1,
+  "id": "dot",
+  "name": "Dot · ChatGPT",
+  "version": "1.0.0",
+  "adapterApiVersion": 1,
+  "entry": "plugin.mjs",
+  "links": { "documentation": "https://learn.chatgpt.com/docs/dots" }
+}

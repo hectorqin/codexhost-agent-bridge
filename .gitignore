@@ -1,0 +1,10 @@
+/agent-bridge.zip
+*.tmp
+*.log
+.env
+.env.*
+/config.json
+/subscription.json
+/events.json
+/history/
+node_modules/

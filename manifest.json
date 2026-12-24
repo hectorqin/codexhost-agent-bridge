@@ -1,0 +1,20 @@
+{
+  "manifestVersion": 2,
+  "id": "agent-bridge",
+  "version": "1.0.0",
+  "name": { "zh-CN": "Agent Bridge", "en": "Agent Bridge" },
+  "description": {
+    "zh-CN": "在 CodexHost 中选择 Dot、Muse 等云端 Bot，管理消息订阅、AgentDock 和公网 HTTPS 连接。",
+    "en": "Connect cloud bots to CodexHost and manage subscriptions, AgentDock and public HTTPS."
+  },
+  "details": {
+    "zh-CN": "在管理页点击 **同步到 Agent 列表**，再重启 CodexHost。扩展在本机托管 MCP 桥接，复用 dot-bridge 配置。同步会在用户 plugins 目录写入 Harness 和启用名单。\n\n需要独立安装 AgentDock 和 Tailscale。开启 Funnel 后，授权客户端可使用 AgentDock 工具。卸载前可在管理页移除 Agent 入口，订阅与会话保存在本机。",
+    "en": "Choose **Sync agents** and restart CodexHost. The extension hosts the MCP bridge and reuses dot-bridge settings. Sync writes harnesses and their enablement list to the user plugins folder.\n\nInstall AgentDock and Tailscale separately. With Funnel enabled, authorized clients can use AgentDock tools. Remove agent entries from this page before uninstalling. Subscriptions and sessions stay on this computer."
+  },
+  "categories": ["integrations", "tools"],
+  "settingsSchema": [
+    { "key": "proxyPort", "type": "number", "min": 0, "max": 65535, "step": 1, "default": 0, "label": { "en": "Webhook HTTP proxy on 127.0.0.1 (0 for direct)", "zh-CN": "Webhook 本机 HTTP 代理端口（0 为直连）" } }
+  ],
+  "page": { "apiVersion": 1, "entry": "page.mjs", "style": "style.css", "title": { "zh-CN": "Agent Bridge", "en": "Agent Bridge" } },
+  "backend": { "apiVersion": 1, "entry": "backend.mjs" }
+}
