@@ -1,5 +1,7 @@
 # Agent Bridge for CodexHost
 
+[![CI](https://github.com/hectorqin/codexhost-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hectorqin/codexhost-agent-bridge/actions/workflows/ci.yml)
+
 在 CodexHost 的 Agent 列表中选择 Dot、Muse 等云端 Bot，把消息发给订阅方，并在原会话查看进度、AgentDock 工具调用摘要和最终回复。
 
 [下载最新插件包](https://github.com/hectorqin/codexhost-agent-bridge/releases/latest/download/agent-bridge.zip) · [版本记录](https://github.com/hectorqin/codexhost-agent-bridge/releases)
@@ -41,3 +43,9 @@ pwsh -NoProfile -File scripts/package.ps1
 ```
 
 打包脚本检查 JavaScript 语法，并将插件运行文件写入根目录的 `agent-bridge.zip`。
+
+## 持续集成与发布
+
+推送分支、提交 PR 或在 Actions 中手动运行 CI 时，Windows 会执行事件测试并打包。Linux 会下载同一份 ZIP，在临时目录加载插件入口并重跑事件测试。检查通过后，可在本次运行的 Artifacts 中下载 `agent-bridge.zip`。
+
+发布新版本时，先更新仓库根目录 `manifest.json` 的 `version` 并提交，再为该提交推送对应的 `vX.Y.Z` 标签。例如版本 `1.0.1` 对应 `v1.0.1`。CI 校验标签与版本一致且测试通过后，会创建 GitHub Release，自动生成版本说明并附上已验证的 ZIP。
