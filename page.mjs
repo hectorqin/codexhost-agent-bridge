@@ -47,21 +47,32 @@ export async function mount(root, api) {
       }
     }
   }
-  async function refresh(full = true) {
-    snapshot = await invoke('snapshot')
+  let refreshSeq = 0
+  async function refresh(full = true, background = false) {
+    const seq = ++refreshSeq
+    if (!snapshot) app.append(label(tr('正在读取连接状态…','Checking connections…')))
+    // Show the current view immediately; slow checks (public HTTPS, tailscale) fill in later.
+    render()
+    const next = await invoke('snapshot')
+    if (seq !== refreshSeq) return
+    snapshot = next
     if (editing && editing !== true) editing = snapshot.bots.find(bot => bot.id === editing.id)
-    if (full || !net) net = await invoke('network')
-    if (full) await refreshPublic()
-    if (view === 'logs') entries = await invoke('activity')
+    render()
+    const jobs = []
+    if (full || !net) jobs.push(invoke('network').then(result => { if (seq === refreshSeq) { net = result; render() } }))
+    if (full) jobs.push(refreshPublic(seq))
+    if (view === 'logs') jobs.push(invoke('activity').then(result => { if (seq === refreshSeq) { entries = result; render() } }))
+    // Background refreshes let slow checks fill in progressively; explicit actions wait for them.
+    if (!background) await Promise.all(jobs)
   }
-  async function run(operation, full = false) {
+  async function run(operation, full = false, background = false) {
     if (busy) return
     busy = true
     warning = notice = ''
     app.setAttribute('aria-busy', 'true')
     try {
       await operation?.()
-      await refresh(full)
+      await refresh(full, background)
     } catch (error) { warning = error.message || String(error) }
     finally {
       busy = false
@@ -71,7 +82,7 @@ export async function mount(root, api) {
   }
   function changeView(key) {
     view = key
-    run(null, key === 'network')
+    run(null, key === 'network', true)
   }
   function statusTitle() {
     const labels = {
@@ -79,7 +90,8 @@ export async function mount(root, api) {
       oauth: 'OAuth', bearer: 'Bearer', offline: tr('未连接','Offline'), metadata: tr('检查 OAuth','Check OAuth'),
       unprotected: tr('鉴权异常','Check authentication'), online: tr('已配置','Configured'),
       conflict: tr('443 路由冲突','Port 443 conflict'), incomplete: tr('待配置','Setup needed'),
-      missing: tr('未安装','Missing'), login: tr('请登录','Sign in'), unknown: tr('检查失败','Check failed')
+      missing: tr('未安装','Missing'), login: tr('请登录','Sign in'), unknown: tr('检查失败','Check failed'),
+      checking: tr('检测中…','Checking…'), pending: tr('待就绪','Pending'), unreachable: tr('不通','Unreachable'), mismatch: tr('地址不匹配','Mismatch')
     }
     const card = (title, state, detail, ok) => el('div','ab-card',label(title),
       el('strong',ok ? 'ab-good' : '',labels[state] ?? '…'),el('small','',detail))
@@ -260,12 +272,25 @@ export async function mount(root, api) {
     return el('div','ab-stack',statusTitle(),bridge,dock,https)
   }
   let namedDraft = '', choosingNamed = false, publicDetailUrl = ''
-  async function refreshPublic() {
-    const result = await invoke('public')
-    publicDetailUrl = result.origin ?? ''
-    publicState = result.state
-    publicOk = result.state === 'online'
-    publicDetail = result.origin ?? ''
+  async function refreshPublic(seq) {
+    // A standalone check gets its own token so an in-flight refresh cannot overwrite it.
+    if (seq === undefined) seq = ++refreshSeq
+    publicState = 'checking'
+    render()
+    try {
+      const result = await invoke('public')
+      if (seq !== refreshSeq) return
+      publicDetailUrl = result.origin ?? ''
+      publicState = result.state
+      publicOk = result.state === 'online'
+      publicDetail = result.origin ?? ''
+    } catch (error) {
+      if (seq !== refreshSeq) return
+      publicState = 'unknown'
+      publicDetail = error.message || String(error)
+      publicOk = false
+    }
+    render()
   }
   function render() {
     const head = row(el('h1','','Agent Bridge'),button(tr('刷新状态','Refresh'),()=>run(null,true)))
@@ -282,7 +307,6 @@ export async function mount(root, api) {
       row(label(date(entry.time)),el('code','',entry.target),el('span','',entry.event))) : [label(tr('暂无投递或工具调用记录','No deliveries or tool calls yet'))])))
   }
   const unsubscribe = api.onLocaleChange?.(next=>{ locale=next; render() })
-  app.append(label(tr('正在读取连接状态…','Checking connections…')))
-  await run(null,true)
+  await run(null,true,true)
   return () => { unsubscribe?.(); app.remove() }
 }

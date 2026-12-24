@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "agent-bridge",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "name": {
     "zh-CN": "Agent Bridge",
     "en": "Agent Bridge"

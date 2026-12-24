@@ -85,6 +85,9 @@ export async function activate(ctx) {
   if (!Number.isInteger(proxyPort) || proxyPort < 0 || proxyPort > 65535) proxyPort = 0
   let channel = ['funnel', 'cf-quick', 'cf-named'].includes(stored.channel) ? stored.channel : 'funnel'
   let namedOrigin = typeof stored.namedOrigin === 'string' ? stored.namedOrigin : ''
+  // The public self-check fetches the tunnel domain from this machine. A funnel domain
+  // resolves to a local Tailscale address the HTTP proxy cannot reach, so bypass the proxy.
+  let noProxy = '127.0.0.1,localhost'
   async function saveChannel() {
     // Only schema-declared keys may be written; an empty optional string is omitted.
     await ctx.writeSettings({ proxyPort, channel, ...(namedOrigin ? { namedOrigin } : {}) })
@@ -93,13 +96,20 @@ export async function activate(ctx) {
     restoreProxy?.()
     if (port) {
       process.env.HTTPS_PROXY = 'http://127.0.0.1:' + port
-      restoreProxy = setGlobalProxyFromEnv({ HTTPS_PROXY: process.env.HTTPS_PROXY, NO_PROXY: '127.0.0.1,localhost' })
+      restoreProxy = setGlobalProxyFromEnv({ HTTPS_PROXY: process.env.HTTPS_PROXY, NO_PROXY: noProxy })
     } else {
       delete process.env.HTTPS_PROXY
       restoreProxy = null
     }
   }
   applyProxy(proxyPort)
+  function bypassProxy(origin) {
+    if (!origin) return
+    const host = new URL(origin).hostname
+    if (noProxy.split(',').includes(host)) return
+    noProxy += ',' + host
+    if (proxyPort) applyProxy(proxyPort)
+  }
 
   // ---- Managed AgentDock: only started when nothing answers on its port ----
   let dockChild = null
@@ -113,7 +123,9 @@ export async function activate(ctx) {
       const cli = existsSync('C:/Program Files/Tailscale/tailscale.exe') ? 'C:/Program Files/Tailscale/tailscale.exe' : 'tailscale'
       const { stdout } = await promisify(execFile)(cli, ['status', '--json'], { windowsHide: true, timeout: 3000 })
       const dns = JSON.parse(stdout).Self?.DNSName?.replace(/\.$/, '')
-      return dns ? 'https://' + dns : null
+      const origin = dns ? 'https://' + dns : null
+      bypassProxy(origin)
+      return origin
     } catch { return null }
   }
   async function ensureDock() {
@@ -148,6 +160,7 @@ export async function activate(ctx) {
     tunnel.child.on('exit', () => { if (quick?.child === tunnel.child) quick = null })
     try {
       quick.origin = await tunnel.origin
+      bypassProxy(quick.origin)
       tunnelError = null
     } catch (error) {
       await stopChild(tunnel.child)
@@ -267,6 +280,7 @@ export async function activate(ctx) {
       const url = new URL(origin ?? '')
       if (url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.hash || url.username) throw new Error('请填写 https:// 开头的域名，不带路径')
       namedOrigin = url.origin
+      bypassProxy(namedOrigin)
     }
     const dock = await dockInfo()
     if (dock.state !== 'offline' && !dock.managed && next !== channel) {
