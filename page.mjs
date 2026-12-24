@@ -56,6 +56,8 @@ export async function mount(root, api) {
     const next = await invoke('snapshot')
     if (seq !== refreshSeq) return
     snapshot = next
+    if (channelDraft === null) channelDraft = snapshot.channel
+    // A failed apply keeps the staged selection so the user can retry or cancel.
     if (editing && editing !== true) editing = snapshot.bots.find(bot => bot.id === editing.id)
     render()
     const jobs = []
@@ -241,24 +243,44 @@ export async function mount(root, api) {
 
     const https = group(tr('公网通道','Public channel'))
     const options = [['funnel','Tailscale Funnel'],['cf-quick',tr('Cloudflare 临时隧道','Cloudflare quick tunnel')],['cf-named',tr('Cloudflare 固定域名','Cloudflare named tunnel')]]
+    // Selecting a channel only stages it; applying is an explicit action because
+    // switching restarts managed services and changes the public connector URL.
     https.append(row(...options.map(([key,title]) =>
-      button((snapshot.channel === key ? '● ' : '○ ') + title, () => {
-        if (key === snapshot.channel) return
-        if (key === 'cf-named') { namedDraft = snapshot.namedOrigin; choosingNamed = true; render(); return }
-        run(async () => { await invoke('channel',{channel:key}); publicDetailUrl = ''; publicState = 'checking'; await refreshPublic(); notice = tr('已切换通道。请到云端 Bot 更新连接器地址。','Channel switched. Update the connector URL in your cloud bots.') },true)
-      }, snapshot.channel === key ? 'selected' : ''))))
-    if (choosingNamed) {
-      const input = el('input')
-      input.style.flex = '1'
-      input.style.width = 'auto'
-      input.placeholder = 'https://mcp.example.com'
-      input.value = namedDraft
-      input.setAttribute('aria-label','Named tunnel origin')
-      input.oninput = () => { namedDraft = input.value }
-      https.append(label(tr('在 Cloudflare Zero Trust 的隧道 Public Hostname 中，将该域名指向 http://127.0.0.1:' + snapshot.mcpPort + '。桥接会同时转发 MCP 和 OAuth 路径。','Point this hostname to http://127.0.0.1:' + snapshot.mcpPort + ' in your tunnel’s Public Hostname settings. The bridge forwards both MCP and OAuth paths.')),
-        row(input, button(tr('保存并切换','Save and switch'),()=>run(async()=>{ await invoke('channel',{channel:'cf-named',origin:namedDraft}); choosingNamed=false; publicDetailUrl = ''; publicState = 'checking'; await refreshPublic(); notice=tr('已切换。请到云端 Bot 更新连接器地址。','Switched. Update the connector URL in your cloud bots.') },true),'primary'),
-          button(tr('取消','Cancel'),()=>{ choosingNamed=false; render() })))
+      button((channelDraft === key ? '● ' : '○ ') + title, () => {
+        if (busy || channelDraft === key) return
+        channelDraft = key
+        if (key === 'cf-named') namedDraft = namedDraft || snapshot.namedOrigin
+        warning = ''
+        render()
+      }, channelDraft === key ? 'selected' : ''))))
+    if (channelDraft !== snapshot.channel) {
+      const apply = () => run(async () => {
+        await invoke('channel', channelDraft === 'cf-named' ? { channel: 'cf-named', origin: namedDraft } : { channel: channelDraft })
+        publicDetailUrl = ''; publicState = 'checking'
+        await refreshPublic()
+        notice = tr('已切换通道。请到云端 Bot 更新连接器地址。','Channel switched. Update the connector URL in your cloud bots.')
+      }, true)
+      if (channelDraft === 'cf-named') {
+        const input = el('input')
+        input.style.flex = '1'
+        input.style.width = 'auto'
+        input.placeholder = 'https://mcp.example.com'
+        input.value = namedDraft
+        input.setAttribute('aria-label','Named tunnel origin')
+        input.oninput = () => { namedDraft = input.value }
+        https.append(label(tr('在 Cloudflare Zero Trust 的隧道 Public Hostname 中，将该域名指向 http://127.0.0.1:' + snapshot.mcpPort + '。桥接会同时转发 MCP 和 OAuth 路径。','Point this hostname to http://127.0.0.1:' + snapshot.mcpPort + ' in your tunnel’s Public Hostname settings. The bridge forwards both MCP and OAuth paths.')),
+          row(input, button(tr('保存并切换','Save and switch'),apply,'primary'),
+            button(tr('取消','Cancel'),()=>{ channelDraft = snapshot.channel; namedDraft = ''; render() })))
+      } else {
+        https.append(label(channelDraft === 'cf-quick'
+          ? tr('切换会启动临时隧道并停用当前通道，域名随即变化，需要到云端 Bot 更新连接器地址。','Switching starts a quick tunnel and stops the current channel. The hostname changes; update the connector URL in your cloud bots.')
+          : tr('切换会改用 Tailscale Funnel 的域名，需要到云端 Bot 更新连接器地址。','Switching uses the Tailscale Funnel hostname. Update the connector URL in your cloud bots.')),
+          row(button(tr('保存并切换','Save and switch'),apply,'primary'),
+            button(tr('取消','Cancel'),()=>{ channelDraft = snapshot.channel; render() })))
+      }
+      https.append(label(tr('下方状态与自检仍对应当前生效通道。','The status and self-check below still describe the active channel.')))
     }
+
     if (snapshot.channel === 'funnel') {
       https.append(row(label(tr('公网域名','Public origin')),link(tr('下载 Tailscale','Get Tailscale'),'https://tailscale.com/download')),
         el('code','ab-url',net?.origin ?? '—'))
@@ -277,9 +299,9 @@ export async function mount(root, api) {
     }
     if (snapshot.channel === 'cf-named') {
       if (snapshot.namedOrigin) https.append(el('code','ab-url',snapshot.namedOrigin))
-      else if (!choosingNamed) {
+      else if (channelDraft === snapshot.channel) {
         https.append(label(tr('尚未配置固定域名。','No named origin configured yet.')),
-          button(tr('配置固定域名','Set up named origin'),()=>{ namedDraft=''; choosingNamed=true; render() }))
+          button(tr('配置固定域名','Set up named origin'),()=>{ namedDraft=''; channelDraft='cf-named'; render() }))
       }
     }
     if (publicState !== 'unknown') {
@@ -289,7 +311,7 @@ export async function mount(root, api) {
     https.append(button(tr('公网自检','Check public access'),()=>run(refreshPublic,true)))
     return el('div','ab-stack',statusTitle(),bridge,dock,https)
   }
-  let namedDraft = '', choosingNamed = false, publicDetailUrl = ''
+  let namedDraft = '', channelDraft = null, publicDetailUrl = ''
   async function refreshPublic(seq) {
     publicDetailUrl = ''
     // A standalone check gets its own token so an in-flight refresh cannot overwrite it.
