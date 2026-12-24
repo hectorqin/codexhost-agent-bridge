@@ -8,9 +8,9 @@
 
 ## 安装
 
-1. 准备支持 v2 Host Extension 的 CodexHost、已启用鉴权的 [AgentDock](https://www.nexusdock.co/download/) 和已登录的 [Tailscale](https://tailscale.com/download)。本版本在 Windows 和 CodexHost 0.56.1 上验证。
+1. 准备支持 v2 Host Extension 的 CodexHost。本版本在 Windows 和 CodexHost 0.56.1 上验证。使用 Tailscale Funnel 时需要已登录的 [Tailscale](https://tailscale.com/download)。
 2. 在 CodexHost 的「设置 → 插件 → 导入插件」中选择 Release 附件 `agent-bridge.zip`，启用 Agent Bridge。
-3. 打开「连接设置」，检查 AgentDock 和 Tailscale Funnel。使用 OAuth 时，在 AgentDock 中将 `AGENTDOCK_SERVER_URL` 设置为 Funnel 的 HTTPS 源地址，例如 `https://your-device.your-tailnet.ts.net`。按需点击「配置并开启公网 HTTPS」。这会在 443 端口公开 MCP 和 OAuth 路由，获授权的客户端可以调用本机工具。
+3. 打开「连接设置」。未安装 AgentDock 时，点击「下载并安装 AgentDock」，插件会下载官方便携版（SHA256 校验）并托管运行；已有独立 AgentDock 会被直接复用。公网通道可选 Tailscale Funnel、Cloudflare 临时隧道或 Cloudflare 固定域名。使用 Funnel 时点击「配置并开启公网 HTTPS」，在 443 端口公开 MCP 和 OAuth 路由，获授权的客户端可以调用本机工具。使用 OAuth 时，将 AgentDock 的 `AGENTDOCK_SERVER_URL` 设置为所选通道的 HTTPS 源地址，例如 `https://your-device.your-tailnet.ts.net`。
 4. 从「概览」复制以 `/mcp` 结尾的连接器地址，在云端 Bot 中添加 MCP 并授权。已有连接器可继续使用原地址。Webhook 出站需要代理时，在「连接设置」填写本机 HTTP 代理端口，默认 0 表示直连。
 5. 在「管理 Bot」中配置入口，点击「保存并同步」或在概览点击「同步到 Agent 列表」，重启 CodexHost 加载 Harness。打开对应 Bot 的「订阅指令」，交给云端 Bot 执行。刷新状态后即可选择已订阅的 Bot 发消息。
 
@@ -23,7 +23,8 @@
 | muse | muse | Poll |
 | muse-work | muse-work | Poll 或 SSE |
 
-- 订阅事件为 `ch.message.created`。Webhook 限 OpenAI 和 ChatGPT 回调域名，Poll 或 SSE 需要订阅端持续监听。订阅端应在 `refreshBefore` 前续订。
+- 订阅事件为 `ch.message.created`。Dot 的 Webhook 回调和续订由 ChatGPT 平台管理。平台会在 `refreshBefore` 前再次调用 `events/subscribe`，到期时间可在插件概览中查看。[MCP Events 续订说明](https://developers.openai.com/apps-sdk/build/mcp-events/#refresh-a-subscription)
+- 使用 Poll 或 SSE 时，由监听服务持续接收事件，在 `refreshBefore` 前按原参数续订并保留已处理的 `cursor`。
 - 按 `session_id` 区分会话。调用 AgentDock 工具时，将事件的 `request_id` 填入 `ch_request_id`，桥接会把调用摘要同步到原会话。通过 `ch_progress(request_id, text)` 更新进度，最后调用一次 `ch_reply(request_id, text)`。
 - 默认本机端口为 AgentDock 18765、桥接 MCP 18766、内部提交 18767。公网入口只需转发 MCP 和 OAuth 路由。桥接复用 AgentDock 的 OAuth 或 Bearer 鉴权。
 

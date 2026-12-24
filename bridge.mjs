@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { request as proxyRequest } from 'node:http'
 import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -335,6 +336,18 @@ export function createBridge(directory, config, post = deliver) {
   }
 
   const mcp = createServer(async (req, res) => {
+    // One public origin serves both MCP and OAuth: forward the OAuth paths to AgentDock unchanged.
+    const oauthPaths = ['/.well-known/oauth-protected-resource', '/.well-known/oauth-authorization-server', '/oauth', '/register']
+    if (oauthPaths.some(path => req.url === path || req.url.startsWith(path + '/') || req.url.startsWith(path + '?'))) {
+      const upstream = proxyRequest({ hostname: '127.0.0.1', port: config.agentDockPort ?? 18765, path: req.url, method: req.method,
+        headers: { ...req.headers, host: '127.0.0.1:' + (config.agentDockPort ?? 18765) } }, response => {
+        res.writeHead(response.statusCode, response.headers)
+        response.pipe(res)
+      })
+      upstream.on('error', () => send(res, 502, { error: 'AgentDock 不可用' }))
+      req.pipe(upstream)
+      return
+    }
     if (req.url !== '/mcp' || req.headers.origin) return send(res, 404, {})
     if (req.method !== 'POST') return res.writeHead(405, { Allow: 'POST' }).end()
     let id = null

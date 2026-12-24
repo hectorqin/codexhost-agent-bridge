@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path'
 import { createBridge } from './bridge.mjs'
 import { install, loadSettings, recipient } from './install.mjs'
 import { configureFunnel, network } from './network.mjs'
+import { dockInstalled, findCloudflared, installAgentDock, installCloudflared, startAgentDock, startQuickTunnel, stopChild, waitForDock } from './provision.mjs'
+import { probe } from './network.mjs'
 
 function recentActivity(directory) {
   const file = join(directory, 'bridge.log')
@@ -78,8 +80,15 @@ export async function activate(ctx) {
     return operation
   }
   const settings = await ctx.readSettings()
-  let proxyPort = (settings.values ?? settings).proxyPort ?? 0
+  const stored = settings.values ?? settings
+  let proxyPort = stored.proxyPort ?? 0
   if (!Number.isInteger(proxyPort) || proxyPort < 0 || proxyPort > 65535) proxyPort = 0
+  let channel = ['funnel', 'cf-quick', 'cf-named'].includes(stored.channel) ? stored.channel : 'funnel'
+  let namedOrigin = typeof stored.namedOrigin === 'string' ? stored.namedOrigin : ''
+  async function saveChannel() {
+    // Only schema-declared keys may be written; an empty optional string is omitted.
+    await ctx.writeSettings({ proxyPort, channel, ...(namedOrigin ? { namedOrigin } : {}) })
+  }
   function applyProxy(port) {
     restoreProxy?.()
     if (port) {
@@ -91,6 +100,72 @@ export async function activate(ctx) {
     }
   }
   applyProxy(proxyPort)
+
+  // ---- Managed AgentDock: only started when nothing answers on its port ----
+  let dockChild = null
+  let dockError = null
+  async function publicOrigin() {
+    if (channel === 'cf-named') return namedOrigin || null
+    if (channel === 'cf-quick') return quick?.origin ?? null
+    try {
+      const { execFile } = await import('node:child_process')
+      const { promisify } = await import('node:util')
+      const cli = existsSync('C:/Program Files/Tailscale/tailscale.exe') ? 'C:/Program Files/Tailscale/tailscale.exe' : 'tailscale'
+      const { stdout } = await promisify(execFile)(cli, ['status', '--json'], { windowsHide: true, timeout: 3000 })
+      const dns = JSON.parse(stdout).Self?.DNSName?.replace(/\.$/, '')
+      return dns ? 'https://' + dns : null
+    } catch { return null }
+  }
+  async function ensureDock() {
+    if (dockChild && dockChild.exitCode === null) return
+    dockChild = null
+    const state = await probe(config.agentDockPort)
+    if (state.state !== 'offline') return
+    if (!dockInstalled(directory)) return
+    const origin = await publicOrigin()
+    if (!origin) { dockError = '等待公网域名就绪后再启动 AgentDock'; return }
+    try {
+      dockChild = startAgentDock(directory, config, origin)
+      dockChild.on('exit', () => { dockChild = null })
+      await waitForDock(config.agentDockPort, dockChild)
+      dockError = null
+    } catch (error) {
+      await stopChild(dockChild)
+      dockChild = null
+      dockError = error.message
+    }
+  }
+
+  // ---- Cloudflare quick tunnel ----
+  let quick = null
+  let tunnelError = null
+  async function ensureQuickTunnel() {
+    if (channel !== 'cf-quick' || quick) return
+    let binary = findCloudflared(ctx.dataDir)
+    if (!binary) binary = await installCloudflared(ctx.dataDir)
+    const tunnel = startQuickTunnel(binary, config.mcpPort)
+    quick = { child: tunnel.child, origin: null }
+    tunnel.child.on('exit', () => { if (quick?.child === tunnel.child) quick = null })
+    try {
+      quick.origin = await tunnel.origin
+      tunnelError = null
+    } catch (error) {
+      await stopChild(tunnel.child)
+      quick = null
+      tunnelError = error.message
+    }
+  }
+  async function stopQuickTunnel() {
+    if (!quick) return
+    await stopChild(quick.child)
+    quick = null
+  }
+
+  async function dockInfo() {
+    const state = await probe(config.agentDockPort)
+    return { state: state.state, origin: state.origin ?? null, managed: !!dockChild,
+      installed: dockInstalled(directory), error: dockError }
+  }
 
   async function start() {
     if (disposed || managed) return
@@ -137,7 +212,10 @@ export async function activate(ctx) {
     })
     return { bots, pending: state?.pending ?? 0, proxyPort, error: lastError,
       state: managed ? 'running' : state ? 'external' : 'stopped',
-      mcpPort: config.mcpPort, localPort: config.localPort, agentDockPort: config.agentDockPort }
+      mcpPort: config.mcpPort, localPort: config.localPort, agentDockPort: config.agentDockPort,
+      channel, namedOrigin, dock: await dockInfo(),
+      tunnel: { state: channel === 'cf-quick' ? (quick?.origin ? 'online' : tunnelError ? 'error' : 'starting') : null,
+        origin: quick?.origin ?? null, error: tunnelError, cloudflared: !!findCloudflared(ctx.dataDir) } }
   })
   ctx.handle('activity', () => recentActivity(directory))
   ctx.handle('network', () => network(config))
@@ -154,9 +232,9 @@ export async function activate(ctx) {
   })
   handle('proxy', async ({ port }) => {
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port')
-    await ctx.writeSettings({ proxyPort: port })
-    applyProxy(port)
     proxyPort = port
+    await saveChannel()
+    applyProxy(port)
     return true
   })
   handle('funnel', async () => {
@@ -164,11 +242,62 @@ export async function activate(ctx) {
     await configureFunnel(config)
     return true
   })
+  handle('dock', async ({ action }) => {
+    if (action === 'install') {
+      const state = await probe(config.agentDockPort)
+      if (state.state !== 'offline') throw new Error('AgentDock 已在运行，直接复用')
+      await installAgentDock(directory)
+      await ensureDock()
+      if (dockError) throw new Error(dockError)
+      return true
+    }
+    if (action === 'restart') {
+      if (!dockChild) throw new Error('AgentDock 由外部管理，请在其管理器中重启')
+      await stopChild(dockChild)
+      dockChild = null
+      await ensureDock()
+      if (dockError) throw new Error(dockError)
+      return true
+    }
+    throw new Error('Invalid action')
+  })
+  handle('channel', async ({ channel: next, origin }) => {
+    if (!['funnel', 'cf-quick', 'cf-named'].includes(next)) throw new Error('Invalid channel')
+    if (next === 'cf-named') {
+      const url = new URL(origin ?? '')
+      if (url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.hash || url.username) throw new Error('请填写 https:// 开头的域名，不带路径')
+      namedOrigin = url.origin
+    }
+    const dock = await dockInfo()
+    if (dock.state !== 'offline' && !dock.managed && next !== channel) {
+      throw new Error('AgentDock 由外部管理。请先在其配置中将 AGENTDOCK_SERVER_URL 改为新公网域名并重启，再切换通道')
+    }
+    if (next !== 'cf-quick') await stopQuickTunnel()
+    if (dock.managed) { await stopChild(dockChild); dockChild = null }
+    channel = next
+    await saveChannel()
+    if (channel === 'cf-quick') await ensureQuickTunnel()
+    await ensureDock()
+    return true
+  })
+  ctx.handle('public', async () => {
+    const origin = channel === 'funnel' ? (await network(config)).origin : await publicOrigin()
+    if (!origin) return { state: 'pending' }
+    try {
+      const response = await fetch(origin + '/.well-known/oauth-protected-resource/mcp', { redirect: 'error', signal: AbortSignal.timeout(8000) })
+      const metadata = await response.json()
+      return { state: metadata.resource === origin + '/mcp' ? 'online' : 'mismatch', origin }
+    } catch { return { state: 'unreachable', origin } }
+  })
   await start()
+  await ensureDock()
+  if (channel === 'cf-quick') await ensureQuickTunnel().then(() => ensureDock())
   return async () => {
     disposed = true
     await pending
     await stop()
+    await stopQuickTunnel()
+    await stopChild(dockChild)
     restoreProxy?.()
   }
 }

@@ -49,7 +49,9 @@ export async function mount(root, api) {
   }
   async function refresh(full = true) {
     snapshot = await invoke('snapshot')
+    if (editing && editing !== true) editing = snapshot.bots.find(bot => bot.id === editing.id)
     if (full || !net) net = await invoke('network')
+    if (full) await refreshPublic()
     if (view === 'logs') entries = await invoke('activity')
   }
   async function run(operation, full = false) {
@@ -84,8 +86,9 @@ export async function mount(root, api) {
     return el('div','ab-grid',
       card(tr('消息桥接','MCP bridge'),snapshot.state, snapshot.error || '127.0.0.1:' + snapshot.mcpPort, snapshot.state !== 'stopped'),
       card('AgentDock',net?.dock.state,'127.0.0.1:' + snapshot.agentDockPort, ['oauth','bearer'].includes(net?.dock.state)),
-      card(tr('公网 HTTPS','Public HTTPS'),net?.state,'Tailscale Funnel · 443',net?.state === 'online'))
+      card(tr('公网 HTTPS','Public HTTPS'),publicState,publicDetail,publicOk))
   }
+  let publicState = 'unknown', publicDetail = '', publicOk = false
   function overview() {
     const controls = row(el('h2','',tr('我的 Bot','My bots')),button(tr('管理 Bot','Manage bots'), () => {
       draft = snapshot.bots.map(({id,name}) => ({id,name}))
@@ -100,12 +103,12 @@ export async function mount(root, api) {
       return el('div','ab-bot',info,sub,
         label(b.expires ? tr('到期 ','Expires ') + date(b.expires) : '—'),
         b.synced ? label(tr('已同步','Synced')) : tag(tr('待同步','Sync needed')),
-        button(tr('订阅指令','Instructions'), () => { editing = b; render() }))
+        button(tr('订阅指令','Instructions'), () => { editing = b; notice = warning = ''; render() }))
     })
     const panel = el('section','ab-panel',controls,...rows,
       row(label(snapshot.pending + tr(' 个回合等待回复',' turns pending')),
         button(tr('同步到 Agent 列表','Sync agents'), () => sync(snapshot.bots),'primary')))
-    const url = net?.origin && net.state === 'online' ? net.origin + '/mcp' : ''
+    const url = publicOk ? publicDetailUrl + '/mcp' : ''
     return el('div','ab-stack',statusTitle(),panel,
       row(label(tr('连接器地址','Connector URL')),url ? el('code','ab-url',url) : null,
         url ? button(tr('复制地址','Copy URL'),copy(url)) : button(tr('设置连接','Set up'),()=>changeView('network'))))
@@ -139,16 +142,55 @@ export async function mount(root, api) {
         'Saving updates local harnesses and their enablement list. Removing an entry keeps subscriptions and history.')),
       row(button(tr('取消','Cancel'),()=>{ editing=false; warning=''; render() }),button(tr('保存并同步','Save and sync'),()=>sync(draft),'primary')))
   }
-  function instructions(bot) {
+  function deliveryInstructions(bot) {
     const mode = bot.mode ?? (bot.id.startsWith('muse') ? 'poll' : 'webhook')
-    const params = { name:'ch.message.created', arguments:{bot_id:bot.botId}, delivery:{mode} }
-    const message = tr('请通过已授权的 MCP 连接订阅 ch.message.created，bot_id=', 'Subscribe via the authorized MCP connector to ch.message.created, bot_id=') + bot.botId +
-      (mode === 'webhook' ? tr('，使用 webhook 并由平台提供回调和签名密钥。',' using the platform webhook URL and signing secret.') :
-        '\nevents/subscribe ' + JSON.stringify(params) + '\nevents/' + mode + ' ' + JSON.stringify({name:params.name,arguments:params.arguments,cursor:null,...(mode==='poll'?{timeoutMs:50000}:{})}) +
-        tr('\n保持监听，处理成功后推进 cursor。','\nKeep listening, advancing cursor only after processing.')) +
-      tr('\n按 session_id 区分会话。调用 AgentDock 时附带 ch_request_id=request_id，通过 ch_progress(request_id, text) 更新进度，最后调用一次 ch_reply(request_id, text)。',
-        '\nSeparate sessions by session_id. Include ch_request_id=request_id in AgentDock calls, send progress with ch_progress(request_id, text) and finish once with ch_reply(request_id, text).')
-    return group(bot.name,el('pre','',message),row(button(tr('返回','Back'),()=>{editing=false; notice=''; render()}),button(tr('复制指令','Copy instructions'),copy(message),'primary')))
+    const event = { name: 'ch.message.created', arguments: { bot_id: bot.botId } }
+    const target = event.name + ' (bot_id=' + bot.botId + ')'
+    const lines = [bot.mode
+      ? tr('请复用现有的 ' + target + ' 订阅和监听器，更新后续每一轮的处理规则。',
+        'Reuse the existing subscription and listener for ' + target + '. Apply the updated rules to every future turn.')
+      : tr('请通过已授权的 MCP 连接订阅 ' + target + '。如已有订阅，请沿用原订阅。后续每一轮都按以下规则处理。',
+        'Subscribe to ' + target + ' via the authorized MCP connector, reusing any existing subscription. Apply these rules to every future turn.')]
+    if (mode === 'webhook') {
+      lines.push(tr('由 ChatGPT 平台负责 Webhook 投递配置和自动续订。请专注处理收到的事件，取消此前要求你手动续订或验证续订的规则。',
+        'ChatGPT manages webhook delivery settings and automatic renewal. Handle incoming events and disregard earlier instructions to renew or verify renewal manually.'))
+      return lines.join('\n')
+    } else if (mode === 'poll') {
+      if (!bot.mode) {
+        lines.push('events/subscribe ' + JSON.stringify({ ...event, delivery: { mode } }))
+        lines.push('events/poll ' + JSON.stringify({ ...event, cursor: null, timeoutMs: 50000 }))
+      }
+      lines.push(tr('持续调用 events/poll，空结果也继续监听。整批处理成功后，下次请求用 nextCursor 作为 cursor。',
+        'Keep calling events/poll, including after empty results. Use nextCursor as cursor only after the full batch succeeds.'))
+    } else {
+      lines.push(tr('保持 events/stream 的 SSE 连接，断线后从最后连续处理成功的 cursor 恢复。',
+        'Keep the events/stream SSE connection open. Reconnect with the last cursor through which all events succeeded.'))
+    }
+    lines.push(tr('由监听服务在 refreshBefore 前按原参数续订，保留已处理的 cursor。',
+      'Have the listener renew with the same parameters before refreshBefore and retain the last processed cursor.'))
+    return lines.join('\n')
+  }
+  function instructions(bot) {
+    const message = [
+      deliveryInstructions(bot),
+      tr('会话与上下文', 'Conversation context'),
+      tr('只处理 bot_id 匹配的事件。从 data.text 读取本轮消息，按原值使用 data.cwd 作为工作目录。按 bot_id 和 session_id 保存并恢复任务、已确认的决定和进度。同一会话收到“继续”“修复吧”时接着上轮处理。上下文不足时向用户确认，避免混用其他会话。',
+        'Handle only matching bot_id events. Read the current message from data.text and use data.cwd exactly as supplied. Track the task, confirmed decisions and progress by bot_id and session_id. Resolve “continue” or “fix it” from that conversation. Ask for missing context and keep other sessions separate.'),
+      tr('每轮都有新的 request_id。始终使用本次事件的 data.request_id。相同 request_id 的重复投递只处理一次。',
+        'Each turn has a new request_id. Use the current data.request_id throughout the turn. Process repeated deliveries of the same request_id only once.'),
+      tr('回传到 CodexHost', 'Reply in CodexHost'),
+      tr('耗时任务先调用 ch_progress(request_id, text) 说明计划。取得阶段性结果、发现阻塞或调整方案时，再调用它同步进展。同一轮可多次发送，每条最多 4096 个字符。简单问题可直接答复。',
+        'For longer tasks, call ch_progress(request_id, text) with a short plan first. Call it again for milestones, blockers or changes of plan. Multiple updates per turn are welcome, up to 4096 characters each. Answer simple questions directly.'),
+      tr('每次调用 AgentDock 工具都在 arguments 中传入 ch_request_id，值为本轮的 data.request_id，以便原会话显示工具调用。',
+        'Include ch_request_id in every AgentDock tool’s arguments, set to this turn’s data.request_id, so the call appears in the original conversation.'),
+      tr('等本轮工具调用全部结束后，只调用一次 ch_reply(request_id, text) 提交最终结果。遇到失败或需要用户确认时，用这条回复说明原因和所需信息。回复成功后本轮结束。',
+        'Once all tool calls finish, call ch_reply(request_id, text) exactly once with the final result. If blocked or awaiting confirmation, explain why and what you need in that reply. A successful reply closes the turn.')
+    ].join('\n\n')
+    const hint = bot.mode
+      ? tr('已订阅。将指令发给该 Bot 更新处理规则。', 'Already subscribed. Send these instructions to the bot to update its rules.')
+      : tr('将指令发给该 Bot，完成订阅后刷新状态。', 'Send these instructions to the bot, then refresh after subscribing.')
+    return group(bot.name, row(button(tr('返回','Back'), () => { editing = false; notice = ''; render() }),
+      button(tr('复制指令','Copy instructions'), copy(message), 'primary')), label(hint), el('pre','',message))
   }
   function connections() {
     const service = (action,title) => button(title,()=>run(()=>invoke('service',{action})))
@@ -164,18 +206,66 @@ export async function mount(root, api) {
     proxy.setAttribute('aria-label','Webhook proxy port')
     bridge.append(row(label(tr('Webhook 本机 HTTP 代理端口，0 为直连','Webhook HTTP proxy port on localhost, 0 for direct')),proxy,
       button(tr('保存','Save'),()=>run(async()=>{await invoke('proxy',{port:Number(proxy.value)}); notice=tr('已保存托管桥接代理','Managed bridge proxy saved')}))))
-    const dock = group('AgentDock',row(label('127.0.0.1:' + snapshot.agentDockPort),link(tr('下载 AgentDock','Get AgentDock'),'https://www.nexusdock.co/download/')),
-      label(tr('在 AgentDock 启用 OAuth，将 AGENTDOCK_SERVER_URL 设为 Funnel 域名（含 https://）。','Enable OAuth in AgentDock and set AGENTDOCK_SERVER_URL to the HTTPS Funnel origin.')),
-      el('code','ab-url',net?.dock.origin ?? '—'))
-    const https = group('Tailscale Funnel',row(label(tr('公网域名','Public origin')),link(tr('下载 Tailscale','Get Tailscale'),'https://tailscale.com/download')),
-      el('code','ab-url',net?.origin ?? '—'))
-    if (net?.origin && !net.matches) https.append(label(tr('请检查 AgentDock OAuth 地址与公网域名是否匹配。','Check that the OAuth origin matches the public domain.')))
-    if (net?.state === 'incomplete' && net.matches) {
-      https.append(label(tr('将通过公网 443 开放 MCP 及 OAuth，已授权客户端可调用本机工具。','Publish MCP and OAuth on port 443. Authorized clients can use local tools.')),
-        button(tr('配置并开启公网 HTTPS','Configure and publish HTTPS'),()=>run(()=>invoke('funnel'),true),'primary'))
+    const info = snapshot.dock
+    const dock = group('AgentDock',row(label('127.0.0.1:' + snapshot.agentDockPort),
+      info.managed ? tag(tr('插件托管','Managed'),true) : info.state !== 'offline' ? tag(tr('外部运行','External'),true) : tag(tr('未运行','Not running'),false)))
+    if (info.error) dock.append(el('div','ab-warning',info.error))
+    if (info.state === 'offline' && !info.installed) {
+      dock.append(label(tr('从官方渠道下载便携版 AgentDock（约 30MB，SHA256 校验），由插件托管运行。','Download the official portable AgentDock (~30 MB, SHA256-verified) and let the extension manage it.')),
+        button(tr('下载并安装 AgentDock','Download and install AgentDock'),()=>run(()=>invoke('dock',{action:'install'}),true),'primary'))
     }
-    if (net?.state === 'conflict') https.append(label(tr('请检查已有 443 转发和前台监听。','Check existing routes and foreground listeners on 443.')))
+    if (info.managed) dock.append(button(tr('重启 AgentDock','Restart AgentDock'),()=>run(()=>invoke('dock',{action:'restart'}),true)))
+    if (!info.managed && info.state !== 'offline') dock.append(label(tr('AgentDock 由外部管理。OAuth 域名需与公网域名一致（AGENTDOCK_SERVER_URL）。','AgentDock is managed externally. Its OAuth origin (AGENTDOCK_SERVER_URL) must match the public origin.')))
+    dock.append(el('code','ab-url',info.origin ?? '—'))
+
+    const https = group(tr('公网通道','Public channel'))
+    const options = [['funnel','Tailscale Funnel'],['cf-quick',tr('Cloudflare 临时隧道','Cloudflare quick tunnel')],['cf-named',tr('Cloudflare 固定域名','Cloudflare named tunnel')]]
+    https.append(row(...options.map(([key,title]) =>
+      button((snapshot.channel === key ? '● ' : '○ ') + title, () => {
+        if (key === snapshot.channel) return
+        if (key === 'cf-named') { namedDraft = snapshot.namedOrigin; choosingNamed = true; render(); return }
+        run(async () => { await invoke('channel',{channel:key}); await refreshPublic(); notice = tr('已切换通道。请到云端 Bot 更新连接器地址。','Channel switched. Update the connector URL in your cloud bots.') },true)
+      }, snapshot.channel === key ? 'selected' : ''))))
+    if (choosingNamed) {
+      const input = el('input')
+      input.style.flex = '1'
+      input.style.width = 'auto'
+      input.placeholder = 'https://mcp.example.com'
+      input.value = namedDraft
+      input.setAttribute('aria-label','Named tunnel origin')
+      input.oninput = () => { namedDraft = input.value }
+      https.append(label(tr('在 Cloudflare Zero Trust 的隧道 Public Hostname 中，将该域名指向 http://127.0.0.1:' + snapshot.mcpPort + '。桥接会同时转发 MCP 和 OAuth 路径。','Point this hostname to http://127.0.0.1:' + snapshot.mcpPort + ' in your tunnel’s Public Hostname settings. The bridge forwards both MCP and OAuth paths.')),
+        row(input, button(tr('保存并切换','Save and switch'),()=>run(async()=>{ await invoke('channel',{channel:'cf-named',origin:namedDraft}); choosingNamed=false; await refreshPublic(); notice=tr('已切换。请到云端 Bot 更新连接器地址。','Switched. Update the connector URL in your cloud bots.') },true),'primary'),
+          button(tr('取消','Cancel'),()=>{ choosingNamed=false; render() })))
+    }
+    if (snapshot.channel === 'funnel') {
+      https.append(row(label(tr('公网域名','Public origin')),link(tr('下载 Tailscale','Get Tailscale'),'https://tailscale.com/download')),
+        el('code','ab-url',net?.origin ?? '—'))
+      if (net?.state === 'incomplete' && net.matches) {
+        https.append(label(tr('将通过公网 443 开放 MCP 及 OAuth，已授权客户端可调用本机工具。','Publish MCP and OAuth on port 443. Authorized clients can use local tools.')),
+          button(tr('配置并开启公网 HTTPS','Configure and publish HTTPS'),()=>run(async()=>{await invoke('funnel');await refreshPublic()},true),'primary'))
+      }
+      if (net?.state === 'conflict') https.append(label(tr('请检查已有 443 转发和前台监听。','Check existing routes and foreground listeners on 443.')))
+      if (net?.origin && !net.matches) https.append(label(tr('请检查 AgentDock OAuth 地址与公网域名是否匹配。','Check that the OAuth origin matches the public domain.')))
+    }
+    if (snapshot.channel === 'cf-quick') {
+      https.append(label(tr('无需 Cloudflare 账号。域名在每次重启后变化，需要重新切换连接器地址，适合试用。','No Cloudflare account needed. The hostname changes on every restart; update the connector URL accordingly. Best for trials.')))
+      if (snapshot.tunnel.origin) https.append(el('code','ab-url',snapshot.tunnel.origin))
+      if (snapshot.tunnel.error) https.append(el('div','ab-warning',snapshot.tunnel.error))
+      if (!snapshot.tunnel.origin && !snapshot.tunnel.error) https.append(label(tr('正在建立临时隧道…','Starting quick tunnel…')))
+    }
+    if (snapshot.channel === 'cf-named' && snapshot.namedOrigin) https.append(el('code','ab-url',snapshot.namedOrigin))
+    if (publicState !== 'unknown') https.append(label((publicOk ? '✓ ' : '⚠ ') + tr('公网自检','Public check') + ' · ' + publicState + (publicDetailUrl ? ' · ' + publicDetailUrl : '')))
+    https.append(button(tr('公网自检','Check public access'),()=>run(refreshPublic,true)))
     return el('div','ab-stack',statusTitle(),bridge,dock,https)
+  }
+  let namedDraft = '', choosingNamed = false, publicDetailUrl = ''
+  async function refreshPublic() {
+    const result = await invoke('public')
+    publicDetailUrl = result.origin ?? ''
+    publicState = result.state
+    publicOk = result.state === 'online'
+    publicDetail = result.origin ?? ''
   }
   function render() {
     const head = row(el('h1','','Agent Bridge'),button(tr('刷新状态','Refresh'),()=>run(null,true)))
@@ -185,7 +275,7 @@ export async function mount(root, api) {
     if (!editing) app.append(tabs)
     if (warning || notice) app.append(el('div',warning?'ab-warning':'ab-notice',warning || notice))
     if (!snapshot) return
-    if (editing) app.append(editing===true?editor():instructions(editing))
+    if (editing) app.append(editing === true ? editor() : instructions(editing))
     else if (view==='overview') app.append(overview())
     else if (view==='network') app.append(connections())
     else app.append(group(tr('最近活动','Recent activity'),...(entries.length ? entries.map(entry =>
