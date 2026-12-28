@@ -1,10 +1,14 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
-import { root, botIdPattern } from './dot/bridge-client.mjs'
+import { root, botIdPattern, isMuseId, recipient } from './dot/bridge-client.mjs'
+
+export { recipient }
 
 const source = import.meta.dirname
+// CH can start the extension before its bundled Harness registry is ready.
+const bundledPlugins = join(dirname(process.execPath), '..', 'app', 'plugins')
 const key = () => randomBytes(32).toString('base64url')
 const read = path => JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
 const json = value => JSON.stringify(value, null, 2) + '\n'
@@ -42,14 +46,37 @@ export function loadSettings(directory) {
   return config
 }
 
-export function recipient(id) {
-  return id.replace(/^dot-/, '')
+export class BotValidationError extends Error {
+  constructor(code, row = 0, value = '') {
+    super([code, row, value].filter(Boolean).join(' '))
+    this.issue = { code, row, value }
+  }
+}
+
+export function validateBots(bots) {
+  if (!Array.isArray(bots) || bots.length > 128) throw new BotValidationError('limit')
+  const ids = new Set()
+  const recipients = new Set()
+  for (const [index, bot] of bots.entries()) {
+    const { id, name } = bot ?? {}
+    const row = index + 1
+    if (typeof id !== 'string' || !botIdPattern.test(id) || /[-_]{2}|[-_]$/.test(id) || !botIdPattern.test(recipient(id))) {
+      throw new BotValidationError('id', row)
+    }
+    if (/^(?:codex|con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(id)) throw new BotValidationError('reserved', row, id)
+    if (typeof name !== 'string' || !name.trim() || name.length > 128) throw new BotValidationError('name', row)
+    if (ids.has(id)) throw new BotValidationError('duplicate', row, id)
+    const botId = recipient(id)
+    if (recipients.has(botId)) throw new BotValidationError('recipient', row, botId)
+    ids.add(id)
+    recipients.add(botId)
+  }
 }
 
 export function install(directory, plugins, bots) {
   const config = loadSettings(directory)
-  if (bots) {
-    if (!Array.isArray(bots) || bots.length > 128) throw new Error('Bot 列表无效')
+  validateBots(bots === undefined ? config.bots : bots)
+  if (bots !== undefined) {
     config.bots = bots.map(({ id, name }) => ({ ...config.bots.find(b => b.id === id), id, name }))
   }
   const enabledPath = join(plugins, 'enabled.json')
@@ -62,34 +89,25 @@ export function install(directory, plugins, bots) {
     const file = join(dir, marker)
     return existsSync(file) && !lstatSync(dir).isSymbolicLink() && readFileSync(file, 'utf8').trim() === 'ch-dot-bridge'
   }
-  const ids = new Set()
-  const recipients = new Set()
-  for (const { id, name } of config.bots) {
-    if (typeof id !== 'string' || !botIdPattern.test(id) || !/^(?:dot|muse)(?:-[a-z][a-z0-9_-]*)?$/.test(id) ||
-        /[-_]{2}|[-_]$/.test(id) || ids.has(id) || typeof name !== 'string' || !name.trim() || name.length > 128) {
-      throw new Error('Bot 名称无效或 ID 重复 ' + id)
+  for (const [index, { id }] of config.bots.entries()) {
+    if (existsSync(join(bundledPlugins, id, 'manifest.json')) || (existsSync(join(plugins, id)) && !owned(id))) {
+      throw new BotValidationError('occupied', index + 1, id)
     }
-    if (recipients.has(recipient(id))) throw new Error('重复的 bot_id ' + recipient(id))
-    recipients.add(recipient(id))
-    if (existsSync(join(plugins, id)) && !owned(id)) {
-      throw new Error('CH 插件目录已被占用 ' + id)
-    }
-    ids.add(id)
   }
   const previous = enabled.enabled.filter(id => typeof id === 'string' && botIdPattern.test(id) && owned(id))
   const keep = enabled.enabled.filter(id => !previous.includes(id))
-  const next = [...new Set([...keep, ...ids])]
-  if (next.length > 128) throw new Error('CH 插件数量超过 128')
+  const next = [...new Set([...keep, ...config.bots.map(bot => bot.id)])]
+  if (next.length > 128) throw new BotValidationError('limit')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   mkdirSync(plugins, { recursive: true })
   for (const { id, name } of config.bots) {
     const dest = join(plugins, id)
     mkdirSync(dest, { recursive: true })
     write(join(dest, marker), 'ch-dot-bridge\n')
-    for (const file of ['plugin.mjs', 'bridge-client.mjs']) {
+    for (const file of ['bridge-client.mjs', 'plugin.mjs']) {
       write(join(dest, file), readFileSync(join(source, 'dot', file), 'utf8'))
     }
-    const links = id.startsWith('muse') ? { documentation: 'https://muse.ai/' } : template.links
+    const links = isMuseId(id) ? { documentation: 'https://muse.ai/' } : template.links
     write(join(dest, 'manifest.json'), json({ ...template, id, name, links }))
   }
   write(join(directory, 'config.json'), json(config))

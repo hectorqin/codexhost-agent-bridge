@@ -130,7 +130,22 @@ export async function mount(root, api) {
   }
   function sync(bots) {
     return run(async () => {
-      await invoke('sync',{bots:bots.map(b=>({id:b.id.trim(),name:b.name.trim()}))})
+      const result = await invoke('sync',{bots:bots.map(b=>({id:b.id.trim(),name:b.name.trim()}))})
+      if (result?.issue) {
+        const { code, row, value } = result.issue
+        const messages = {
+          id: tr('ID 需以小写字母开头，最多 48 位。可用小写字母、数字和单个分隔符 - 或 _。dot- 后需以小写字母开头。',
+            'Use up to 48 lowercase letters or digits with single - or _ separators. Start the ID and any dot- suffix with a letter.'),
+          name: tr('请填写显示名称，最多 128 个字符。','Enter a display name of up to 128 characters.'),
+          reserved: tr('该 ID 为系统保留，请更换。','This ID is reserved. Choose another.'),
+          duplicate: tr('Harness ID 重复','Duplicate Harness ID'),
+          recipient: tr('多个入口指向同一个 bot_id','Multiple entries use the same bot_id'),
+          occupied: tr('该 ID 已被其他 CH 插件占用','Another CH plugin uses this ID'),
+          limit: tr('Bot 或已启用插件数量超过 128。','The Bot or enabled plugin count exceeds 128.')
+        }
+        const prefix = row ? tr('第 ' + row + ' 行，', 'Row ' + row + ', ') : ''
+        throw new Error(prefix + messages[code] + (value ? ' (' + value + ')' : ''))
+      }
       editing = false
       notice = tr('已同步。请重启 CodexHost 加载 Agent 列表。','Synced. Restart CodexHost to load the agent list.')
     })
@@ -150,15 +165,15 @@ export async function mount(root, api) {
         button(tr('移除','Remove'),()=>{ draft.splice(index,1); render() },'danger'))
     })
     return group(tr('管理 Bot','Manage bots'),
-      label(tr('使用 dot、muse 或带后缀的 ID。dot-work 对应 bot_id=work，muse-work 对应 bot_id=muse-work。',
-        'Use dot, muse or a suffixed ID. dot-work routes to work, muse-work routes to muse-work.')),
+      label(tr('可自定义小写 ID，例如 mydot 对应 bot_id=mydot。dot-work 对应 bot_id=work。Muse 使用 muse 或 muse- 开头的 ID。',
+        'Use a lowercase ID such as mydot for bot_id=mydot. dot-work routes to work. For Muse, use muse or a muse- prefix.')),
       ...rows,button(tr('＋ 添加 Bot','＋ Add bot'),()=>{ draft.push({id:'',name:''}); render(); app.querySelectorAll('input')[rows.length*2]?.focus() }),
       label(tr('保存会更新本机 Harness 文件和启用名单。移除只取消入口，保留订阅与历史。',
         'Saving updates local harnesses and their enablement list. Removing an entry keeps subscriptions and history.')),
       row(button(tr('取消','Cancel'),()=>{ editing=false; warning=''; render() }),button(tr('保存并同步','Save and sync'),()=>sync(draft),'primary')))
   }
   function deliveryInstructions(bot) {
-    const mode = bot.mode ?? (bot.id.startsWith('muse') ? 'poll' : 'webhook')
+    const mode = bot.mode ?? (bot.isMuse ? 'poll' : 'webhook')
     const event = { name: 'ch.message.created', arguments: { bot_id: bot.botId } }
     const target = event.name + ' (bot_id=' + bot.botId + ')'
     const lines = [bot.mode

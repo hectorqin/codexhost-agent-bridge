@@ -3,7 +3,8 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } fr
 import { setGlobalProxyFromEnv } from 'node:http'
 import { join, resolve } from 'node:path'
 import { createBridge } from './bridge.mjs'
-import { install, loadSettings, recipient } from './install.mjs'
+import { BotValidationError, install, loadSettings, validateBots } from './install.mjs'
+import { isMuseId, recipient } from './dot/bridge-client.mjs'
 import { configureFunnel, network } from './network.mjs'
 import { dockInstalled, findCloudflared, installAgentDock, installCloudflared, startAgentDock, startQuickTunnel, stopChild, waitForDock } from './provision.mjs'
 import { probe } from './network.mjs'
@@ -220,7 +221,7 @@ export async function activate(ctx) {
     const bots = loadSettings(directory).bots.map(({ id, name }) => {
       const botId = recipient(id)
       const sub = active.find(s => s.botId === botId)
-      return { id, name, botId, synced: enabled.includes(id) && existsSync(join(plugins, id, '.ch-bot')),
+      return { id, name, botId, isMuse: isMuseId(id), synced: enabled.includes(id) && existsSync(join(plugins, id, '.ch-bot')),
         mode: sub?.mode ?? null, expires: sub?.expires ?? null }
     })
     return { bots, pending: state?.pending ?? 0, proxyPort, error: lastError,
@@ -232,7 +233,25 @@ export async function activate(ctx) {
   })
   ctx.handle('activity', () => recentActivity(directory))
   ctx.handle('network', () => network(config))
-  handle('sync', ({ bots }) => install(directory, plugins, bots))
+  handle('sync', async ({ bots }) => {
+    try {
+      const entries = bots === undefined ? loadSettings(directory).bots : bots
+      validateBots(entries)
+      // Bundled Harnesses live outside the user plugin directory.
+      if (ctx.harnesses?.describe) {
+        for (const [index, { id }] of entries.entries()) {
+          if (!existsSync(join(plugins, id)) && await ctx.harnesses.describe(id)) {
+            throw new BotValidationError('occupied', index + 1, id)
+          }
+        }
+      }
+      return install(directory, plugins, bots)
+    } catch (error) {
+      // CH replaces thrown backend errors with a generic message.
+      if (error instanceof BotValidationError) return { issue: error.issue }
+      throw error
+    }
+  })
   handle('service', async ({ action }) => {
     if (!['start','stop','restart'].includes(action)) throw new Error('Invalid action')
     if (action !== 'start') {

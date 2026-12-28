@@ -7,6 +7,14 @@ import { createInterface } from 'node:readline'
 export const root = join(process.env.CODEXHOST_DATA_DIR || join(homedir(), '.codexhost'), 'dot-bridge')
 export const botIdPattern = /^[a-z][a-z0-9_-]{0,47}$/
 
+export function recipient(id) {
+  return id.replace(/^dot-/, '')
+}
+
+export function isMuseId(id) {
+  return id === 'muse' || id.startsWith('muse-')
+}
+
 export function readConfig(directory = root) {
   return JSON.parse(readFileSync(join(directory, 'config.json'), 'utf8').replace(/^\uFEFF/, ''))
 }

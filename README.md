@@ -16,9 +16,12 @@
 
 ## 消息与工具
 
+自定义 Harness ID 默认使用 Dot 配置，事件的 `bot_id` 与输入一致。兼容旧配置时会去掉 `dot-` 前缀。Muse 使用 `muse` 或 `muse-` 开头的 ID。每个入口的 Harness ID 和事件 bot_id 都需唯一。
+
 | Harness ID | 事件 bot_id | 常用投递方式 |
 | --- | --- | --- |
 | dot | dot | Webhook |
+| mydot | mydot | Webhook |
 | dot-work | work | Webhook |
 | muse | muse | Poll |
 | muse-work | muse-work | Poll 或 SSE |

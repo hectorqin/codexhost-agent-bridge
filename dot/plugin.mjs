@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { botIdPattern, readConfig, root, submit } from './bridge-client.mjs'
+import { botIdPattern, isMuseId, readConfig, recipient, root, submit } from './bridge-client.mjs'
 
 const { id: harnessId, name: agentName } = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'))
 const museCatalog = {
   models: [{ ref: { id: 'muse' }, label: 'Muse' }], defaultModel: { id: 'muse' }, thinkingOptions: []
 }
-const isMuse = harnessId === 'muse' || harnessId.startsWith('muse-')
+const isMuse = isMuseId(harnessId)
 const capabilities = {
   configuration: { selectModel: !isMuse, selectThinkingOption: !isMuse, selectPermissionMode: false, permissionModeScope: 'live' },
   history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false }
@@ -46,7 +46,7 @@ export function createHarnessAdapter({ environment = {} } = {}) {
   if (!bot && harnessId !== 'dot') throw new Error('缺少 Bot 配置 ' + harnessId)
   const catalog = isMuse ? museCatalog : bot?.catalog ?? config.catalog
   const history = join(directory, 'history', harnessId === 'dot' ? '' : harnessId)
-  const fixedBot = isMuse ? harnessId : harnessId.replace(/^dot-/, '')
+  const fixedBot = recipient(harnessId)
   const sessions = new Map()
   mkdirSync(history, { recursive: true })
   return {
@@ -177,7 +177,7 @@ function makeSession(config, file, snapshot, cwd, release) {
       if (isMuse && requested && requested !== harnessId) return fail('invalidRequest', 'Muse 会话只能发送给 @' + harnessId)
       const botId = isMuse ? harnessId : requested ?? snapshot.botId ?? config.defaultBot ?? 'default'
       if (typeof botId !== 'string' || !botIdPattern.test(botId)) return fail('invalidRequest', '请使用 @muse 任务内容 的格式')
-      if (harnessId === 'dot' && config.bots?.some(entry => entry.id === botId && entry.id.startsWith('muse'))) {
+      if (harnessId === 'dot' && config.bots?.some(entry => entry.id === botId && isMuseId(entry.id))) {
         return fail('invalidRequest', '请从 CH 的 Agent 列表选择 ' + botId + ' 后新建会话')
       }
       if (snapshot.botId && snapshot.botId !== botId) {
