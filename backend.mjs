@@ -189,7 +189,7 @@ export async function activate(ctx) {
     let servers
     try {
       if (await standalone(config)) return
-      servers = createBridge(directory, config)
+      servers = createBridge(directory, { ...config, codexhostDataDir: data })
       await listen(servers.mcp, config.mcpPort)
       await listen(servers.local, config.localPort)
       managed = servers

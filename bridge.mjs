@@ -2,12 +2,14 @@ import { createServer } from 'node:http'
 import { request as proxyRequest } from 'node:http'
 import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { deliver, equal, validateCallback } from './webhook.mjs'
 import { botIdPattern, readConfig, root } from './dot/bridge-client.mjs'
 import { advertise, argumentsSummary, createAgentDockClient, failure, summarize } from './agentdock-client.mjs'
 import { createEventQueue } from './event-queue.mjs'
+import { createThreadResolver } from './thread-context.mjs'
 
 const eventName = 'ch.message.created'
 const ttl = 7 * 86400000
@@ -17,8 +19,13 @@ const schema = names => ({ type: 'object', required: names, additionalProperties
 const botFilter = { type: 'string', pattern: botIdPattern.source,
   description: 'The exact lowercase CodexHost bot alias, e.g. muse. Omit only for the default inbox.' }
 const event = { name: eventName, description: 'A CodexHost message addressed to one bot. Subscribe with your bot_id.',
-  delivery: ['webhook', 'poll', 'stream'], inputSchema: { ...schema([]), properties: { bot_id: botFilter } },
-  payloadSchema: schema([...fields, 'bot_id']) }
+  delivery: ['webhook'], inputSchema: { ...schema([]), properties: { bot_id: botFilter } },
+  payloadSchema: {
+    ...schema([...fields, 'bot_id']),
+    properties: { ...schema([...fields, 'bot_id']).properties,
+      host_thread_id: { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+        description: 'The CodexHost host thread ID for --parent-thread when delegating.' } }
+  } }
 const replyTool = {
   name: 'ch_reply', description: 'Return the final answer to the original CodexHost turn. Use its exact request_id once.',
   inputSchema: schema(['request_id', 'text']),
@@ -76,6 +83,10 @@ export function createBridge(directory, config, post = deliver) {
   const pending = new Map()
   const completed = new Map()
   const queue = createEventQueue(join(directory, 'events.json'))
+  const codexhostDataDir = config.codexhostDataDir ?? process.env.CODEXHOST_DATA_DIR ??
+    (basename(directory) === 'dot-bridge' ? join(directory, '..') : join(homedir(), '.codexhost'))
+  const resolveHostThreadId = createThreadResolver(config.hostThreadsDir ??
+    join(codexhostDataDir, 'mapping-store', 'threads'))
   const agentDock = createAgentDockClient(config.agentDockPort ?? 18765)
   function active(botId) {
     const entry = subscriptions.get(botId)
@@ -98,14 +109,19 @@ export function createBridge(directory, config, post = deliver) {
     }
   }
 
+  function logRequest(method, details) {
+    log('events ' + method + (details ? ' ' + details : ''))
+  }
+
   async function change(method, params) {
     const { name, delivery, ttlMs } = params
     const filters = params.arguments ?? {}
     const empty = valid(filters, [])
     const mode = delivery?.mode
-    if (name !== eventName || !['webhook', 'poll', 'stream'].includes(mode) ||
+    if (method === 'events/subscribe') logRequest(method, 'mode=' + mode + ' bot=' + (filters.bot_id ?? 'default'))
+    if (name !== eventName || !['webhook', 'poll', 'push', 'stream'].includes(mode) ||
         (!empty && (!valid(filters, ['bot_id']) || !botIdPattern.test(filters.bot_id)))) {
-      throw rpcError(-32602, 'Expected ch.message.created with optional lowercase bot_id and webhook, poll or stream delivery')
+      throw rpcError(-32602, 'Expected ch.message.created with optional lowercase bot_id and webhook, poll or push delivery')
     }
     const botId = filters.bot_id ?? 'default'
     const subscription = active(botId)
@@ -119,12 +135,14 @@ export function createBridge(directory, config, post = deliver) {
     const key = mode === 'webhook' ? [owner, url, name, canonical] : [owner, mode, name, canonical]
     const id = 'sub_' + createHash('sha256').update(JSON.stringify(key)).digest('hex')
     if (method === 'events/unsubscribe') {
+      logRequest(method, 'mode=' + mode + ' bot=' + botId)
       if (subscriptions.get(botId)?.id === id) persist(botId, null)
       return {}
     }
     if (mode !== 'webhook') {
       if (subscription && subscription.id !== id) throw rpcError(-32602, botId + ' 已被订阅，请选其他名称或先解除原订阅')
       if (ttlMs != null && (!Number.isSafeInteger(ttlMs) || ttlMs < 1)) throw rpcError(-32602, 'Invalid ttlMs')
+      // Keep stream as a legacy persisted mode; protocol clients advertise and subscribe with push.
       const queued = { id, owner, botId, mode, expires: Date.now() + Math.min(ttlMs ?? ttl, ttl) }
       persist(botId, queued)
       return { id, refreshBefore: new Date(queued.expires).toISOString(), cursor: null, truncated: false }
@@ -174,7 +192,7 @@ export function createBridge(directory, config, post = deliver) {
   function queuedSubscription(params) {
     const botId = params.arguments?.bot_id ?? 'default'
     const entry = active(botId)
-    if (params.name !== eventName || !['poll', 'stream'].includes(entry?.mode)) {
+    if (params.name !== eventName || !['poll', 'push', 'stream'].includes(entry?.mode)) {
       throw rpcError(-32602, 'No active poll or stream subscription for ' + botId)
     }
     return botId
@@ -231,7 +249,10 @@ export function createBridge(directory, config, post = deliver) {
         return { protocolVersion, capabilities: { events: {}, tools: {} }, serverInfo: { name: 'ch-dot', version: '1.0.0' } }
       }
       case 'ping': return {}
-      case 'events/list': return { events: [event] }
+      case 'events/list': {
+        logRequest(method, 'events=1')
+        return { events: [event] }
+      }
       case 'events/poll': return poll(params)
       case 'events/subscribe':
       case 'events/unsubscribe': {
@@ -421,7 +442,9 @@ export function createBridge(directory, config, post = deliver) {
     if (!subscription) return send(res, 409, { error: '请先在目标 Bot 订阅 ch.message.created，bot_id=' + data.bot_id })
     const id = data.request_id
     if (pending.has(id) || completed.has(id)) return send(res, 409, { error: '重复的请求标识' })
-    const payload = { eventId: 'evt_' + id, timestamp: new Date().toISOString(), name: eventName, data, cursor: null }
+    const hostThreadId = resolveHostThreadId(data.session_id)
+    const eventData = hostThreadId ? { ...data, host_thread_id: hostThreadId } : data
+    const payload = { eventId: 'evt_' + id, timestamp: new Date().toISOString(), name: eventName, data: eventData, cursor: null }
     if (Buffer.byteLength(JSON.stringify(payload)) > 262144) return send(res, 413, { error: '消息超出 256 KiB 事件限制' })
     const timer = setTimeout(() => task.finish(504, { error: '等待 ' + data.bot_id + ' 回复超时' }), config.timeoutMs)
     const streaming = req.headers.accept === 'application/x-ndjson'
@@ -445,7 +468,7 @@ export function createBridge(directory, config, post = deliver) {
     }
     pending.set(id, task)
     res.once('close', () => task.finish(499, {}))
-    if (subscription.mode === 'poll' || subscription.mode === 'stream') {
+    if (['poll', 'push', 'stream'].includes(subscription.mode)) {
       try {
         const seq = queue.enqueue(data.bot_id, payload, Date.now() + config.timeoutMs)
         if (seq === null) task.finish(503, { error: 'Bot 事件队列已满，请稍后重试' })

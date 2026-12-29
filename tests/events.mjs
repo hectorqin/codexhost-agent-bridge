@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createBridge } from '../bridge.mjs'
@@ -26,7 +26,16 @@ const fake = createServer((req, res) => {
 })
 
 const dir = mkdtempSync(join(tmpdir(), 'ch-poll-'))
-const config = { mcpKey: 'mcp-test-key', localKey: 'local-test-key', localPort, mcpPort, agentDockPort: agentPort, timeoutMs: 8000 }
+const threadDir = join(dir, 'threads')
+mkdirSync(threadDir, { recursive: true })
+const sessionId = 'f4a924d7-f367-4dc9-a1e3-a8989750f81e'
+const hostThreadId = '537afb4d-7f0d-4976-8b36-27405a975631'
+writeFileSync(join(threadDir, hostThreadId + '.json'), JSON.stringify({
+  formatVersion: 1, hostThreadId, harnessId: 'mydot', archived: false,
+  nativeSessionRef: { harnessId: 'mydot', nativeSessionId: sessionId, formatVersion: 1 }
+}))
+const config = { mcpKey: 'mcp-test-key', localKey: 'local-test-key', localPort, mcpPort, agentDockPort: agentPort,
+  timeoutMs: 8000, hostThreadsDir: threadDir }
 const delivered = []
 const { mcp, local } = createBridge(dir, config, async (sub, id, payload) => {
   if (payload.type === 'verification') return {status: 200, response: JSON.stringify({challenge: payload.challenge})}
@@ -42,27 +51,51 @@ const mcpCall = async (method, params) => {
   })
   return JSON.parse(await r.text())
 }
-const submit = (rid, text, bot_id = 'muse') => fetch('http://127.0.0.1:' + localPort + '/submit', {
+const submit = (rid, text, bot_id = 'muse', session_id = 's1') => fetch('http://127.0.0.1:' + localPort + '/submit', {
   method: 'POST',
   headers: { 'content-type': 'application/json', authorization: 'Bearer local-test-key' },
-  body: JSON.stringify({ request_id: rid, session_id: 's1', cwd: 'C:/x', text, model: 'm', thinking: 't', bot_id })
+  body: JSON.stringify({ request_id: rid, session_id, cwd: 'C:/x', text, model: 'm', thinking: 't', bot_id })
 }).then(r => r.json().then(j => ({ status: r.status, j })))
 const botParams = extra => ({ name: 'ch.message.created', arguments: { bot_id: 'muse' }, ...extra })
 
 async function main() {
   check((await mcpCall('events/list', {})).error === 'AgentDock 鉴权失败', 'unprotected upstream denied even with a bearer header')
   requireAuth = true
+  const initialize = await mcpCall('initialize', { protocolVersion: '2025-11-25' })
+  check(initialize.result?.capabilities?.events && initialize.result?.capabilities?.tools,
+    'initialize advertises events and tools')
+  const listed = (await mcpCall('events/list', {})).result
+  const catalog = listed?.events?.find(item => item.name === 'ch.message.created')
+  check(catalog?.delivery?.length === 1 && catalog.delivery[0] === 'webhook',
+    'ChatGPT event catalog advertises only the supported webhook delivery')
+  check(catalog?.payloadSchema?.properties?.host_thread_id?.type === 'string',
+    'event catalog advertises optional host_thread_id')
   const dot = {name:'ch.message.created', arguments:{bot_id:'dot'}}
   const delivery = {mode:'webhook', url:'https://chatgpt.com/test', secret:'whsec_' + Buffer.alloc(32).toString('base64')}
   check((await mcpCall('events/subscribe', {...dot, delivery})).result?.id, 'Dot webhook challenge')
-  const turn = submit('dot1', 'hello dot', 'dot')
+  const turn = submit('dot1', 'hello dot', 'dot', sessionId)
   check((await mcpCall('events/poll', dot)).error?.code === -32602, 'poll cannot consume Dot webhook')
   while (!delivered.length) await sleep(10)
-  check(delivered[0].bot_id === 'dot' && delivered[0].request_id === 'dot1', 'Dot webhook routing')
+  check(delivered[0].bot_id === 'dot' && delivered[0].request_id === 'dot1' &&
+    delivered[0].host_thread_id === hostThreadId, 'Dot webhook routing resolves host_thread_id')
+  const cached = submit('dot3', 'cached session', 'dot', sessionId)
+  while (delivered.length < 2) await sleep(10)
+  check(delivered[1].host_thread_id === hostThreadId, 'resolved host_thread_id is cached')
+  await mcpCall('tools/call', {name:'ch_reply',arguments:{request_id:'dot3',text:'answer cached'}})
+  check((await cached).j.text === 'answer cached', 'cached event replies normally')
   await mcpCall('tools/call', {name:'ch_reply',arguments:{request_id:'dot1',text:'answer dot'}})
   check((await turn).j.text === 'answer dot', 'Dot reply reaches original turn')
+  const unknown = submit('dot2', 'unknown session', 'dot', '00000000-0000-0000-0000-000000000000')
+  while (delivered.length < 3) await sleep(10)
+  check(!Object.hasOwn(delivered[2], 'host_thread_id'), 'unknown session omits host_thread_id')
+  await mcpCall('tools/call', {name:'ch_reply',arguments:{request_id:'dot2',text:'answer unknown'}})
+  check((await unknown).j.text === 'answer unknown', 'event without host_thread_id still replies')
   const sub = await mcpCall('events/subscribe', botParams({ delivery: { mode: 'poll' } }))
   check(sub.result && typeof sub.result.id === 'string', 'poll subscription accepted')
+  const pushCheck = await mcpCall('events/subscribe', {
+    name: 'ch.message.created', arguments: { bot_id: 'muse-extra' }, delivery: { mode: 'push' }
+  })
+  check(typeof pushCheck.result?.id === 'string', 'draft push mode remains accepted for non-ChatGPT clients')
 
   const p1 = submit('r1', 'hello one')
   const poll1 = (await mcpCall('events/poll', botParams({ cursor: null, timeoutMs: 3000 }))).result
@@ -101,6 +134,10 @@ async function main() {
 
   const saved = JSON.parse(readFileSync(join(dir, 'events.json'), 'utf8'))
   check(saved.events.length === 0, 'delivered events are removed from the durable queue')
+
+  const eventsLog = readFileSync(join(dir, 'bridge.log'), 'utf8')
+  check(eventsLog.includes('events events/list events=1'), 'event discovery is logged')
+  check(eventsLog.includes('events events/subscribe mode=webhook bot=dot'), 'webhook subscriptions are logged')
 
   mcp.close(); local.close(); fake.close()
   clearTimeout(killer)

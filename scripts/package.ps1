@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot '..'
 $files = @('manifest.json','backend.mjs','network.mjs','provision.mjs','page.mjs','style.css','bridge.mjs','agentdock-client.mjs',
-    'event-queue.mjs','webhook.mjs','install.mjs','dot/manifest.json','dot/plugin.mjs','dot/bridge-client.mjs')
+    'event-queue.mjs','thread-context.mjs','webhook.mjs','install.mjs','dot/manifest.json','dot/plugin.mjs','dot/bridge-client.mjs')
 $dest = Join-Path $source 'agent-bridge.zip'
 $temp = $dest + '.' + [guid]::NewGuid() + '.tmp'
 $archive = [IO.Compression.ZipFile]::Open($temp, 'Create')

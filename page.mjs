@@ -206,6 +206,8 @@ export async function mount(root, api) {
       tr('会话与上下文', 'Conversation context'),
       tr('只处理 bot_id 匹配的事件。从 data.text 读取本轮消息，按原值使用 data.cwd 作为工作目录。按 bot_id 和 session_id 保存并恢复任务、已确认的决定和进度。同一会话收到“继续”“修复吧”时接着上轮处理。上下文不足时向用户确认，避免混用其他会话。',
         'Handle only matching bot_id events. Read the current message from data.text and use data.cwd exactly as supplied. Track the task, confirmed decisions and progress by bot_id and session_id. Resolve “continue” or “fix it” from that conversation. Ask for missing context and keep other sessions separate.'),
+      tr('在 CodexHost 中创建委派或子会话时，必须把本轮事件的 data.host_thread_id 原值传给 codexhost delegate start --parent-thread。没有该字段时不要猜测，也不要换成 session_id。',
+        'When creating a CodexHost delegation or child thread, pass this event’s data.host_thread_id verbatim to codexhost delegate start --parent-thread. If the field is absent, do not guess or substitute session_id.'),
       tr('每轮都有新的 request_id。始终使用本次事件的 data.request_id。相同 request_id 的重复投递只处理一次。',
         'Each turn has a new request_id. Use the current data.request_id throughout the turn. Process repeated deliveries of the same request_id only once.'),
       tr('回传到 CodexHost', 'Reply in CodexHost'),

@@ -24,11 +24,11 @@
 | mydot | mydot | Webhook |
 | dot-work | work | Webhook |
 | muse | muse | Poll |
-| muse-work | muse-work | Poll 或 SSE |
+| muse-work | muse-work | Poll 或 Push |
 
-- 订阅事件为 `ch.message.created`。Dot 的 Webhook 回调和续订由 ChatGPT 平台管理。平台会在 `refreshBefore` 前再次调用 `events/subscribe`，到期时间可在插件概览中查看。[MCP Events 续订说明](https://developers.openai.com/apps-sdk/build/mcp-events/#refresh-a-subscription)
-- 使用 Poll 或 SSE 时，由监听服务持续接收事件，在 `refreshBefore` 前按原参数续订并保留已处理的 `cursor`。
-- 按 `session_id` 区分会话。调用 AgentDock 工具时，将事件的 `request_id` 填入 `ch_request_id`，桥接会把调用摘要同步到原会话。通过 `ch_progress(request_id, text)` 更新进度，最后调用一次 `ch_reply(request_id, text)`。
+- 订阅事件为 `ch.message.created`。事件目录对 ChatGPT 只声明 `webhook` 投递，符合 MCP Events 草案的 `poll`、`push`、`webhook` 枚举；`push` 使用 `events/stream` 长连接。Dot 的 Webhook 回调和续订由 ChatGPT 平台管理，平台会在 `refreshBefore` 前再次调用 `events/subscribe`，到期时间可在插件概览中查看。[MCP Events 续订说明](https://developers.openai.com/apps-sdk/build/mcp-events/#refresh-a-subscription)
+- 使用 Poll 或 Push 时，由监听服务持续接收事件，在 `refreshBefore` 前按原参数续订并保留已处理的 `cursor`。
+- 按 `session_id` 区分会话。调用 AgentDock 工具时，将事件的 `request_id` 填入 `ch_request_id`，桥接会把调用摘要同步到原会话。通过 `ch_progress(request_id, text)` 更新进度，最后调用一次 `ch_reply(request_id, text)`。事件还会附带 `host_thread_id`，表示当前会话对应的 CodexHost 线程；委派时将它传给 `codexhost delegate start --parent-thread`，避免子会话落到 `client:local-cli` 下。
 - 默认本机端口为 AgentDock 18765、桥接 MCP 18766、内部提交 18767。公网入口只需转发 MCP 和 OAuth 路由。桥接复用 AgentDock 的 OAuth 或 Bearer 鉴权。
 
 ## 运行与升级
@@ -39,7 +39,7 @@
 
 ## 本地测试和打包
 
-使用 Node.js 24.16+ 和 PowerShell 7，在仓库根目录执行以下命令。事件测试在本机启动模拟 AgentDock 和订阅端，覆盖 Webhook、Poll、SSE 与回复路由。
+使用 Node.js 24.16+ 和 PowerShell 7，在仓库根目录执行以下命令。事件测试在本机启动模拟 AgentDock 和订阅端，覆盖 Webhook、Poll、Push（`events/stream`）与回复路由。
 
 ```powershell
 node tests/events.mjs
