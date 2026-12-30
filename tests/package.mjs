@@ -9,6 +9,7 @@ const root = new URL('../', import.meta.url)
 const manifest = JSON.parse(readFileSync(new URL('manifest.json', root), 'utf8'))
 assert.equal(manifest.id, 'agent-bridge')
 assert.equal(manifest.manifestVersion, 2)
+assert.ok(typeof manifest.author === 'string' && manifest.author.trim(), 'The registry requires a non-empty author')
 assert.ok(readFileSync(new URL(manifest.page.style, root), 'utf8').trim())
 
 const page = await import(new URL(manifest.page.entry, root))
